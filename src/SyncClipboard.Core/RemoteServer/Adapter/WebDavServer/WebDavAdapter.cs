@@ -22,6 +22,8 @@ public sealed class WebDavAdapter : IServerAdapter<WebDavConfig>, IStorageBasedS
     private WebDavConfig _webDavConfig;
     private SyncConfig? _syncConfig;
 
+    internal IHistorySyncServer History { get; }
+
     public WebDavAdapter(ILogger logger, IAppConfig appConfig)
     {
         _logger = logger;
@@ -30,6 +32,7 @@ public sealed class WebDavAdapter : IServerAdapter<WebDavConfig>, IStorageBasedS
         _webDavConfig = new WebDavConfig(); // 默认配置，将通过SetConfig更新
         _syncConfig = new SyncConfig(); // 默认SyncConfig，将通过SetConfig更新
         _webDav = CreateWebDavInstance();
+        History = new WebDavHistoryStore(() => _webDav, () => _webDavConfig);
     }
 
     public void SetConfig(WebDavConfig config, SyncConfig syncConfig)

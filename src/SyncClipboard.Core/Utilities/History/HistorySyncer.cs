@@ -53,7 +53,7 @@ public class HistorySyncer
         bool sortByLastAccessed = false,
         CancellationToken token = default)
     {
-        if (_remoteServerFactory.Current is not IOfficialSyncServer remoteServer)
+        if (_remoteServerFactory.Current is not IHistorySyncServer remoteServer)
         {
             return [];
         }
@@ -79,7 +79,7 @@ public class HistorySyncer
 
     public async Task SyncAllAsync(DateTime? modifiedAfter, CancellationToken token = default)
     {
-        if (_remoteServerFactory.Current is not IOfficialSyncServer remoteServer)
+        if (_remoteServerFactory.Current is not IHistorySyncServer remoteServer)
         {
             return;
         }
@@ -198,7 +198,7 @@ public class HistorySyncer
     /// <returns>返回是否已将本地状态更新为 Synced</returns>
     public async Task SyncOneAsync(HistoryRecord record, CancellationToken token = default)
     {
-        if (_remoteServerFactory.Current is not IOfficialSyncServer remoteServer)
+        if (_remoteServerFactory.Current is not IHistorySyncServer remoteServer)
         {
             _logger.Write("HistorySyncer", "当前远程服务器不支持历史记录同步");
             return;
@@ -245,7 +245,7 @@ public class HistorySyncer
     /// 从服务器拉取指定时间范围内的所有历史记录(分页获取)
     /// </summary>
     private static async Task<List<HistoryRecordDto>> FetchRemoteRangeAsync(
-        IOfficialSyncServer remoteServer,
+        IHistorySyncServer remoteServer,
         DateTime? before,
         DateTime? after,
         ProfileTypeFilter types,
@@ -256,6 +256,20 @@ public class HistorySyncer
         bool sortByLastAccessed,
         CancellationToken token)
     {
+        if (remoteServer is IHistorySnapshotServer snapshotServer)
+        {
+            var snapshot = await snapshotServer.GetHistorySnapshotAsync(token);
+            var records = snapshot.Where(r =>
+                ((int)types & (1 << (int)r.Type)) != 0
+                && (!before.HasValue || (sortByLastAccessed ? r.LastAccessed.LocalDateTime : r.CreateTime.LocalDateTime) < before)
+                && (!after.HasValue || (sortByLastAccessed ? r.LastAccessed.LocalDateTime : r.CreateTime.LocalDateTime) >= after)
+                && (!modifiedAfter.HasValue || r.LastModified.LocalDateTime >= modifiedAfter)
+                && (!starred.HasValue || r.Starred == starred)
+                && (string.IsNullOrEmpty(searchText) || r.Text.Contains(searchText, StringComparison.OrdinalIgnoreCase)));
+            return records.OrderByDescending(r => sortByLastAccessed ? r.LastAccessed : r.CreateTime)
+                .ThenBy(r => Profile.GetProfileId(r.Type, r.Hash), StringComparer.Ordinal)
+                .Take((int)Math.Min((long)pageLimit * 50, int.MaxValue)).ToList();
+        }
         var allRecords = new List<HistoryRecordDto>();
         var page = 1;
 

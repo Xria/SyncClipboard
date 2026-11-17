@@ -13,7 +13,7 @@ namespace SyncClipboard.Core.UserServices.ClipboardService;
 
 public class HistoryService : ClipboardHander
 {
-    private IOfficialSyncServer? _historySyncServer;
+    private IHistorySyncServer? _historySyncServer;
     private IRemoteClipboardServer? _currentServer;
     private readonly SingletonTask _syncingTask;
     private DateTimeOffset? _lastSyncTime;
@@ -104,7 +104,7 @@ public class HistoryService : ClipboardHander
         _currentServer = currentServer;
         SetRuntimeConfig();
 
-        _historySyncServer = currentServer as IOfficialSyncServer;
+        _historySyncServer = currentServer as IHistorySyncServer;
         if (_historySyncServer is not null)
         {
             _historySyncServer.HistoryChanged += OnRemoteHistoryChanged;
@@ -123,7 +123,7 @@ public class HistoryService : ClipboardHander
     {
         var runtimeHistoryConfig = new RuntimeHistoryConfig
         {
-            EnableSyncHistory = _currentServer is IOfficialSyncServer
+            EnableSyncHistory = _currentServer is IHistorySyncServer
                 && _historyConfig.EnableSyncHistory
                 && _historyConfig.EnableHistory,
         };
@@ -205,6 +205,11 @@ public class HistoryService : ClipboardHander
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(syncSession.Token, token);
         token = linked.Token;
+        if (_historySyncServer.RequiresHistoryPolling)
+        {
+            await PollHistoryAsync(token).ConfigureAwait(false);
+            return;
+        }
         var serverTime = await _historySyncServer.GetServerTimeAsync(token).ConfigureAwait(false);
         var timeDifference = (DateTimeOffset.Now - serverTime).Duration().TotalMinutes;
         if (timeDifference > 5)
@@ -224,6 +229,30 @@ public class HistoryService : ClipboardHander
             await SaveServerTime(token).ConfigureAwait(false);
             trayIcon.SetStatusString(SERVICE_NAME, $"Synchronized. Last sync time {_lastSyncTime?.LocalDateTime.ToString("HH:mm")}", false);
             await Task.Delay(TimeSpan.FromMinutes(1), token).ConfigureAwait(false);
+        }
+    }
+
+    private async Task PollHistoryAsync(CancellationToken token)
+    {
+        // WebDAV has no push channel or authoritative clock. Reconcile complete snapshots,
+        // including on retries, rather than advancing a cursor using the local wall clock.
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                using (await historyManager.PauseCleanupAsync(token).ConfigureAwait(false))
+                {
+                    historyTransferQueue.ResumeQueue();
+                    await historySyncer.SyncAllAsync(null, token).ConfigureAwait(false);
+                }
+                trayIcon.SetStatusString(SERVICE_NAME, $"Synchronized. Last sync time {DateTime.Now:HH:mm}", false);
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                trayIcon.SetStatusString(SERVICE_NAME, $"History synchronization failed: {ex.Message}", error: true);
+                Logger?.Write($"[HistoryService] WebDAV history polling failed: {ex.Message}");
+            }
+            await Task.Delay(TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
         }
     }
 

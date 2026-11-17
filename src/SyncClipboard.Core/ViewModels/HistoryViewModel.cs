@@ -53,7 +53,7 @@ public partial class HistoryViewModel : ObservableObject
     private readonly IMousePositionProvider _mousePositionProvider;
     private readonly IServiceProvider _serviceProvider;
     private readonly ForegroundWindowTrackingService _foregroundWindowTrackingService;
-    private IOfficialSyncServer? historySyncServer;
+    private IHistorySyncServer? historySyncServer;
 
     [ObservableProperty]
     private bool _enableSyncHistory;
@@ -159,7 +159,7 @@ public partial class HistoryViewModel : ObservableObject
 
         var currentServer = remoteServerFactory.Current;
         _enableSyncHistory = runtimeConfig.GetConfig<RuntimeHistoryConfig>().EnableSyncHistory;
-        historySyncServer = _enableSyncHistory ? currentServer as IOfficialSyncServer : null;
+        historySyncServer = _enableSyncHistory ? currentServer as IHistorySyncServer : null;
 
         runtimeConfig.ListenConfig<RuntimeHistoryConfig>(OnHistoryConfigChanged);
 
@@ -186,7 +186,7 @@ public partial class HistoryViewModel : ObservableObject
             EnableSyncHistory = newEnable;
             if (EnableSyncHistory)
             {
-                historySyncServer = remoteServerFactory.Current as IOfficialSyncServer;
+                historySyncServer = remoteServerFactory.Current as IHistorySyncServer;
                 _ = Reload();
             }
             else
@@ -1246,7 +1246,7 @@ public partial class HistoryViewModel : ObservableObject
     private void OnRemoteServerChanged()
     {
         var currentServer = remoteServerFactory.Current;
-        historySyncServer = EnableSyncHistory ? currentServer as IOfficialSyncServer : null;
+        historySyncServer = EnableSyncHistory ? currentServer as IHistorySyncServer : null;
         _ = Reload();
     }
 

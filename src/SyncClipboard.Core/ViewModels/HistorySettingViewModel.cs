@@ -1,4 +1,4 @@
-﻿using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using SyncClipboard.Core.Commons;
 using SyncClipboard.Core.Interfaces;
@@ -58,7 +58,7 @@ public partial class HistorySettingViewModel : ObservableObject
 
     private void UpdateServerSyncSupported()
     {
-        ServerSyncSupported = _remoteServerFactory.Current is IOfficialSyncServer;
+        ServerSyncSupported = _remoteServerFactory.Current is IHistorySyncServer;
     }
 
     private HistoryConfig GetCurrentRecord()

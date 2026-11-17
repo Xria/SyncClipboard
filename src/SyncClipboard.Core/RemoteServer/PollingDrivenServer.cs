@@ -7,7 +7,7 @@ using SyncClipboard.Core.Utilities.Runner;
 
 namespace SyncClipboard.Core.RemoteServer;
 
-public sealed class PollingDrivenServer : IRemoteClipboardServer
+public class PollingDrivenServer : IRemoteClipboardServer
 {
     private readonly ILogger _logger;
     private readonly IStorageBasedServerAdapter _serverAdapter;

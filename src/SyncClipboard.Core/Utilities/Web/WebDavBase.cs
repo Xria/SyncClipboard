@@ -225,6 +225,47 @@ namespace SyncClipboard.Core.Utilities.Web
             return true;
         }
 
+        public async Task PutHistoryFile(string url, string localPath,
+            IProgress<HttpDownloadProgress>? progress = null, CancellationToken token = default)
+        {
+            using var cancellationSource = CreateRequestCancellationSource(token);
+            using var stream = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using HttpContent content = progress is null
+                ? new StreamContent(stream)
+                : new ProgressableStreamContent(stream, progress, cancellationSource.Token);
+            using var response = await HttpClient.PutAsync(url, content, cancellationSource.Token);
+            response.EnsureSuccessStatusCode();
+        }
+
+        public async Task MoveHistoryFile(string source, string destination, CancellationToken token = default)
+        {
+            using var cancellationSource = CreateRequestCancellationSource(token);
+            using var request = new HttpRequestMessage(new HttpMethod("MOVE"), source);
+            request.Headers.Add("Destination", new Uri(HttpClient.BaseAddress!, destination).AbsoluteUri);
+            request.Headers.Add("Overwrite", "F");
+            using var response = await HttpClient.SendAsync(request, cancellationSource.Token);
+            response.EnsureSuccessStatusCode();
+        }
+
+        public async Task EnsureDirectory(string url, CancellationToken token = default)
+        {
+            // Avoid collection redirects: HttpClient removes Authorization when following them.
+            AdjustDirectoryUrl(ref url);
+            try
+            {
+                await CreateDirectory(url, token);
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.MethodNotAllowed or HttpStatusCode.Forbidden)
+            {
+                // RFC 4918 uses 405 for existing collections; some nginx DAV servers return 403.
+                // Confirm existence before accepting either status as an idempotent MKCOL.
+                if (!await DirectoryExist(url, token))
+                {
+                    throw;
+                }
+            }
+        }
+
         private CancellationTokenSource CreateRequestCancellationSource(CancellationToken? cancelToken = null)
         {
             var cancellationSource = CancellationTokenSource.CreateLinkedTokenSource(cancelToken ?? CancellationToken.None);

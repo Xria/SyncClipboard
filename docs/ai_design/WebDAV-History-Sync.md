@@ -1,0 +1,83 @@
+# WebDAV history synchronization
+
+Implementation date: 2026-10-28
+Upstream base: Jeric-X/SyncClipboard fd25fd62409967a69cec842cabaec2c00adf901d (version 3.3.3).
+
+## Behavior
+
+WebDAV accounts now expose the existing history-sync capability through IHistorySyncServer.
+IOfficialSyncServer inherits that interface for compatibility; official adapters retain their existing behavior.
+HistoryPollingDrivenServer retains PollingDrivenServer's current-clipboard transport and adds the WebDAV history transport.
+The existing history switch, filters, transfer queue, content controls, and local database are reused.
+S3 remains unchanged.
+
+When history synchronization is enabled, clients poll a full merged history snapshot every 15 seconds, retrying after errors.
+Only new event documents are downloaded after the initial scan. A directory listing is still needed on each scan.
+A full-snapshot interface prevents pagination from assembling different index generations during synchronization.
+
+## Wire format
+
+Within the configured WebDAV folder:
+
+- history-v1/records/{guid:N}-{SHA256(body)}.json: published immutable event.
+- history-v1/records/{guid:N}-{SHA256(body)}.json.pending: staging upload, ignored by readers.
+- history-v1/data/{SHA256(transfer-data)}: image/file/group transfer data, separate from the legacy file/ cleanup folder.
+
+Each event contains schemaVersion=1, the existing HistoryRecordDto, and an optional transfer-data hash.
+An upload writes a unique pending file, verifies its downloaded body, then publishes it with WebDAV MOVE and Overwrite:F.
+Interrupted staging writes cannot hide existing records or block future synchronization. Unpublished staging files may remain.
+Published event bodies are checked against their filenames before being cached or merged.
+Readers merge by profile identity (type plus normalized hash) and select a deterministic winner by
+version descending, deletion flag descending, modification time descending, and event filename descending.
+Identical-revision concurrent deletion wins a stale edit. New copies after deletion use a higher revision.
+Deleting a record appends a tombstone so an offline device does not resurrect it.
+Updates and uploads copy DTOs rather than mutating cached or caller-owned objects.
+
+## Why no shared index
+
+An initial compare-and-swap index design passed simulated conditional-PUT tests but lost 15 of 100 records in a real two-client test.
+The configured DAV implementation accepted conditional headers without providing atomic read-modify-write semantics under concurrency.
+It also briefly exposed partial PUT bodies and emitted weak ETags for newly written resources.
+The shipped design therefore does not rely on ETags, server clocks, or shared-file overwrites.
+
+## Required WebDAV operations
+
+GET, PUT, PROPFIND (Depth:1), MKCOL, and MOVE within the same configured folder.
+Directory requests end in '/' to avoid redirect-related loss of the Authorization header.
+Existing-collection MKCOL status 403/405 is accepted only after PROPFIND confirms the collection exists.
+All other HTTP failures remain errors. Attachment PUT failures cannot publish a history event.
+Downloaded transfer data must pass SHA-256 verification before being accepted.
+
+## Retention
+
+The WebDAV account has MaxHistoryCount=100 and HistoryRetentionMinutes=10080 by default.
+Both are editable through the existing generated account settings UI; zero disables the corresponding limit.
+Full snapshot synchronization applies logical deletion to expired or excess records. Starred/pinned records are protected.
+All participating devices should use the same settings; any active client can apply its configured limits to the shared history.
+As on the official server, protected records may cause the active count to exceed the configured limit.
+
+Deletion is logical, not secure erasure. Immutable earlier events, tombstones, staging files, and old attachment blobs are not
+physically compacted in this first version. Storage can grow over time despite the visible record limit.
+Safe event compaction and blob garbage collection require a separate synchronization protocol; do not manually remove individual
+published events while clients are running, because that can discard tombstones or reveal an older revision.
+The existing content is not end-to-end encrypted by this feature.
+
+## Validation
+
+- Full core test suite after implementation: 987 passed, 48 skipped, 0 failed.
+  The opt-in real WebDAV test is included in those skips when credentials are absent.
+- Real WebDAV integration test, run separately with explicit process environment credentials: passed.
+  Two independent clients uploaded 100 synthetic records; a third cold reader observed all 100 distinct records.
+  Star, pin, delete, and binary attachment SHA-256 round trips also passed.
+  Test collections were uniquely named and deleted in finally blocks. No real clipboard entries were uploaded for testing.
+- New unit tests cover independent concurrent writes without ETags, simultaneous edits, tombstones, intentional restoration,
+  corrupted/partial reads, failed attachment uploads, interrupted staging uploads, filters, and protected-record retention.
+- Windows WinUI3 x64 self-contained publish is built from this tree.
+- No live GUI launch or long-duration user workload was performed. The installed running client was not replaced.
+
+## Reproduction
+
+Build: dotnet publish src/SyncClipboard.WinUI3/SyncClipboard.WinUI3.csproj -c Release -r win-x64 -p:Platform=x64 -p:WindowsAppSDKSelfContained=true --self-contained true
+Tests: dotnet test src/SyncClipboard.Test/SyncClipboard.Test.csproj -p:Platform=x64
+Opt-in integration: set SYNC_CLIPBOARD_WEBDAV_TEST_URL, SYNC_CLIPBOARD_WEBDAV_TEST_USER, SYNC_CLIPBOARD_WEBDAV_TEST_PASSWORD,
+then filter TestCategory=WebDavIntegration. The test creates/deletes only a unique synthetic collection.

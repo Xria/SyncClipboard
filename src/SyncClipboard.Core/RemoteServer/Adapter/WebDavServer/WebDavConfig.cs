@@ -25,6 +25,12 @@ public record WebDavConfig : IAdapterConfig<WebDavConfig>
     [PropertyDisplay("PreciseDelete", Description = "PreciseDeleteDescription")]
     public bool PreciseDelete { get; set; } = false;
 
+    [PropertyDisplay("MaxHistoryCount", Description = "MaxHistoryCountDescription")]
+    public uint MaxHistoryCount { get; set; } = 100;
+
+    [PropertyDisplay("ServerHistoryRetentionMinutes", Description = "ServerHistoryRetentionDescription")]
+    public uint HistoryRetentionMinutes { get; set; } = 10080;
+
     public string CustomName { get; set; } = string.Empty;
 
     [JsonIgnore]
