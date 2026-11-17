@@ -62,7 +62,7 @@ public partial class HistorySettingViewModel : ObservableObject
 
     private void UpdateServerSyncSupported()
     {
-        ServerSyncSupported = _remoteServerFactory.Current is IOfficialSyncServer;
+        ServerSyncSupported = _remoteServerFactory.Current is IHistorySyncServer;
     }
 
     private HistoryConfig GetCurrentRecord()

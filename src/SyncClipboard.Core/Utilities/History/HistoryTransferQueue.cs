@@ -592,7 +592,7 @@ public class HistoryTransferQueue : IDisposable
 
     private async Task ExecuteDownloadAsync(TransferTask task, CancellationToken ct)
     {
-        if (_remoteServerFactory.Current is not IOfficialSyncServer server)
+        if (_remoteServerFactory.Current is not IHistorySyncServer server)
             throw new InvalidOperationException("当前服务器不支持历史记录同步");
         var profile = task.Profile;
         var persistentDir = _profileEnv.GetPersistentDir();
@@ -627,7 +627,7 @@ public class HistoryTransferQueue : IDisposable
 
     private async Task ExecuteUploadAsync(TransferTask task, CancellationToken ct)
     {
-        if (_remoteServerFactory.Current is not IOfficialSyncServer server)
+        if (_remoteServerFactory.Current is not IHistorySyncServer server)
             throw new InvalidOperationException("当前服务器不支持历史记录同步");
         var profile = task.Profile;
         var record = await _historyManager.GetOrCreateHistoryRecord(profile, ct);
@@ -653,7 +653,7 @@ public class HistoryTransferQueue : IDisposable
     }
 
     private async Task<HistoryRecordDto> UploadContentAsync(
-        TransferTask task, IOfficialSyncServer server, HistoryRecord record, Profile profile, CancellationToken ct)
+        TransferTask task, IHistorySyncServer server, HistoryRecord record, Profile profile, CancellationToken ct)
     {
         var transferData = await profile.PrepareTransferData(_profileEnv.GetPersistentDir(), ct);
         var persistentInfo = await profile.Persist(_profileEnv.GetPersistentDir(), ct);

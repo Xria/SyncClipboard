@@ -3,6 +3,7 @@ using SyncClipboard.Core.Commons;
 using SyncClipboard.Core.Interfaces;
 using SyncClipboard.Core.Models.UserConfigs;
 using SyncClipboard.Core.RemoteServer.Adapter;
+using SyncClipboard.Core.RemoteServer.Adapter.WebDavServer;
 
 namespace SyncClipboard.Core.RemoteServer;
 
@@ -169,7 +170,9 @@ public class RemoteClipboardServerFactory : IDisposable
             }
             else if (adapter is IStorageBasedServerAdapter pollingServerAdapter)
             {
-                server = new PollingDrivenServer(_serviceProvider, pollingServerAdapter);
+                server = adapter is WebDavAdapter webDav
+                    ? new HistoryPollingDrivenServer(_serviceProvider, pollingServerAdapter, webDav.History)
+                    : new PollingDrivenServer(_serviceProvider, pollingServerAdapter);
             }
             else
             {
