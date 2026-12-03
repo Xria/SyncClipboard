@@ -32,7 +32,7 @@ public sealed class WebDavAdapter : IServerAdapter<WebDavConfig>, IStorageBasedS
         _webDavConfig = new WebDavConfig(); // 默认配置，将通过SetConfig更新
         _syncConfig = new SyncConfig(); // 默认SyncConfig，将通过SetConfig更新
         _webDav = CreateWebDavInstance();
-        History = new WebDavHistoryStore(() => _webDav, () => _webDavConfig);
+        History = new WebDavHistoryStore(() => _webDav, () => _webDavConfig, logger);
     }
 
     public void SetConfig(WebDavConfig config, SyncConfig syncConfig)

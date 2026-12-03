@@ -171,8 +171,95 @@ public class WebDavHistoryTests
         Assert.AreEqual(1, (await store.GetHistorySnapshotAsync(Token)).Count);
         dav.CorruptEvents = true;
         var reader = new WebDavHistoryStore(() => client);
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => reader.GetHistorySnapshotAsync(Token));
+        Assert.IsEmpty(await reader.GetHistorySnapshotAsync(Token));
         Assert.AreEqual(0, dav.Overwrites);
+    }
+
+    [TestMethod]
+    public async Task UnreadableEventsDoNotBlockOtherRecordsOrUploads()
+    {
+        using var dav = new MemoryDav();
+        using var client = new TestDav(dav);
+        var store = new WebDavHistoryStore(() => client);
+        await store.UploadHistoryAsync(Record(1), null, cancellationToken: Token);
+        PublishRaw(dav, """{"schemaVersion":2,"record":{"hash":"2","type":"Text","text":"newer schema"}}""");
+        PublishRaw(dav, """{"schemaVersion":1,"record":{"hash":"3","type":"Video","text":"unknown type"}}""");
+        PublishRaw(dav, """{"schemaVersion":1,"record":{"hash":"4","type":"Text"}}""", hashedBody: "other bytes");
+        var reader = new WebDavHistoryStore(() => client);
+        Assert.AreEqual("1", (await reader.GetHistorySnapshotAsync(Token)).Single().Hash);
+        await reader.UploadHistoryAsync(Record(5), null, cancellationToken: Token);
+        string[] expected = ["1", "5"];
+        CollectionAssert.AreEquivalent(expected, (await reader.GetHistorySnapshotAsync(Token)).Select(r => r.Hash).ToArray());
+    }
+
+    [TestMethod]
+    public async Task EventsRemovedFromTheServerAreNotKeptAliveByTheCache()
+    {
+        using var dav = new MemoryDav();
+        using var client = new TestDav(dav);
+        var store = new WebDavHistoryStore(() => client);
+        await store.UploadHistoryAsync(Record(1), null, cancellationToken: Token);
+        await store.UploadHistoryAsync(Record(2), null, cancellationToken: Token);
+        Assert.HasCount(2, await store.GetHistorySnapshotAsync(Token));
+
+        dav.RemoveEvents(text => text.Contains("\"hash\":\"2\"", StringComparison.Ordinal));
+        Assert.AreEqual("1", (await store.GetHistorySnapshotAsync(Token)).Single().Hash);
+        // A record missing remotely must really be uploaded again instead of being answered from the cache.
+        await store.UploadHistoryAsync(Record(2), null, cancellationToken: Token);
+        Assert.HasCount(2, await new WebDavHistoryStore(() => client).GetHistorySnapshotAsync(Token));
+
+        dav.RemoveDirectory("/history-v1");
+        await store.UploadHistoryAsync(Record(3), null, cancellationToken: Token);
+        Assert.AreEqual("3", (await store.GetHistorySnapshotAsync(Token)).Single().Hash);
+    }
+
+    [TestMethod]
+    public async Task MissingAccountFolderIsAnErrorRatherThanAnEmptyHistory()
+    {
+        using var dav = new MemoryDav();
+        using var client = new TestDav(dav, "https://dav.test/clipboard/");
+        var store = new WebDavHistoryStore(() => client);
+        var error = await Assert.ThrowsExactlyAsync<HttpRequestException>(() => store.GetHistorySnapshotAsync(Token));
+        Assert.AreEqual(HttpStatusCode.NotFound, error.StatusCode);
+
+        // An existing account folder without history-v1 is a legitimately empty history.
+        dav.AddDirectory("/clipboard");
+        Assert.IsEmpty(await store.GetHistorySnapshotAsync(Token));
+    }
+
+    [TestMethod]
+    public async Task DeletionWritesNoTextAndRestoreUploadsTheCompleteRecord()
+    {
+        using var dav = new MemoryDav();
+        using var client = new TestDav(dav);
+        var store = new WebDavHistoryStore(() => client);
+        var original = Record(1);
+        var uploaded = await store.UploadHistoryAsync(original, null, cancellationToken: Token);
+        await store.UpdateHistoryAsync(ProfileType.Text, "1", new()
+        {
+            IsDelete = true,
+            Version = uploaded.Version + 1,
+            LastModified = DateTimeOffset.UtcNow
+        }, Token);
+        var tombstone = (await store.GetHistorySnapshotAsync(Token)).Single();
+        Assert.IsTrue(tombstone.IsDeleted);
+        Assert.AreEqual(1, dav.EventTexts.Count(text => text.Contains(original.Text, StringComparison.Ordinal)));
+
+        // The tombstone cannot supply the text, so restoring requires a complete upload.
+        var restoredAt = tombstone.LastModified.AddSeconds(1);
+        await Assert.ThrowsExactlyAsync<RemoteHistoryNotFoundException>(() => store.UpdateHistoryAsync(
+            ProfileType.Text, "1", new()
+            {
+                IsDelete = false,
+                Version = tombstone.Version + 1,
+                LastAccessed = restoredAt,
+                LastModified = restoredAt
+            }, Token));
+        original.LastAccessed = restoredAt;
+        original.LastModified = restoredAt;
+        Assert.IsFalse((await store.UploadHistoryAsync(original, null, cancellationToken: Token)).IsDeleted);
+        var cold = new WebDavHistoryStore(() => client);
+        Assert.AreEqual(original.Text, (await cold.GetHistorySnapshotAsync(Token)).Single().Text);
     }
 
     [TestMethod]
@@ -228,6 +315,9 @@ public class WebDavHistoryTests
         CollectionAssert.AreEquivalent(new[] { "1", "2" }, snapshot.Where(r => !r.IsDeleted).Select(r => r.Hash).ToArray());
         Assert.IsTrue(snapshot.Single(r => r.Hash == "3").IsDeleted);
         Assert.IsTrue(snapshot.Single(r => r.Hash == "4").IsDeleted);
+        // Expiry tombstones must not write the content again.
+        Assert.AreEqual(1, dav.EventTexts.Count(text => text.Contains("text 3", StringComparison.Ordinal)));
+        Assert.AreEqual(1, dav.EventTexts.Count(text => text.Contains("text 4", StringComparison.Ordinal)));
         var cold = new WebDavHistoryStore(() => client, () => limits);
         Assert.AreEqual(2, (await cold.GetHistorySnapshotAsync(Token)).Count(r => !r.IsDeleted));
         Assert.AreEqual(0, dav.Overwrites);
@@ -312,12 +402,19 @@ public class WebDavHistoryTests
         LastAccessed = DateTimeOffset.UtcNow.AddMinutes(-number)
     };
 
-    private sealed class TestDav(MemoryDav handler) : WebDavBase
+    // Publishes bytes directly, as another client version or a damaged server could.
+    private static void PublishRaw(MemoryDav dav, string body, string? hashedBody = null)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hashedBody ?? body)));
+        dav.Write($"/history-v1/records/{Guid.NewGuid():N}-{hash}.json", Encoding.UTF8.GetBytes(body));
+    }
+
+    private sealed class TestDav(MemoryDav handler, string baseAddress = "https://dav.test/") : WebDavBase
     {
         protected override IAppConfig AppConfig { get; } = Mock.Of<IAppConfig>();
         protected override string User => "test";
         protected override string Token => "test";
-        protected override string BaseAddress => "https://dav.test/";
+        protected override string BaseAddress => baseAddress;
         protected override bool TrustInsecureCertificate => false;
         protected override HttpClient CreateHttpClient() => new(handler, disposeHandler: false) { BaseAddress = new Uri(BaseAddress) };
     }
@@ -325,8 +422,10 @@ public class WebDavHistoryTests
     // Deliberately supplies no ETag or conditional update support.
     private sealed class MemoryDav : HttpMessageHandler
     {
+        private const string RecordFolder = "/history-v1/records/";
         private readonly Dictionary<string, byte[]> _files = [];
-        private readonly HashSet<string> _directories = [];
+        // The configured account folder ("") exists, as SyncClipboard's legacy files require.
+        private readonly HashSet<string> _directories = [""];
         private readonly object _gate = new();
         public bool FailDataPut { get; set; }
         public bool CorruptData { get; set; }
@@ -335,6 +434,58 @@ public class WebDavHistoryTests
         public int PartialReads { get; set; }
         public int Overwrites { get; private set; }
         public string[] Paths { get { lock (_gate) { return _files.Keys.ToArray(); } } }
+
+        public string[] EventTexts
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _files.Where(f => f.Key.StartsWith(RecordFolder, StringComparison.Ordinal))
+                        .Select(f => Encoding.UTF8.GetString(f.Value)).ToArray();
+                }
+            }
+        }
+
+        public void AddDirectory(string folder)
+        {
+            lock (_gate)
+            {
+                _directories.Add(folder);
+            }
+        }
+
+        public void Write(string path, byte[] bytes)
+        {
+            lock (_gate)
+            {
+                _files[path] = bytes;
+            }
+        }
+
+        public void RemoveEvents(Func<string, bool> matchText)
+        {
+            lock (_gate)
+            {
+                foreach (var path in _files.Where(f => f.Key.StartsWith(RecordFolder, StringComparison.Ordinal)
+                    && matchText(Encoding.UTF8.GetString(f.Value))).Select(f => f.Key).ToArray())
+                {
+                    _files.Remove(path);
+                }
+            }
+        }
+
+        public void RemoveDirectory(string folder)
+        {
+            lock (_gate)
+            {
+                _directories.RemoveWhere(d => d == folder || d.StartsWith(folder + "/", StringComparison.Ordinal));
+                foreach (var path in _files.Keys.Where(p => p.StartsWith(folder + "/", StringComparison.Ordinal)).ToArray())
+                {
+                    _files.Remove(path);
+                }
+            }
+        }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {

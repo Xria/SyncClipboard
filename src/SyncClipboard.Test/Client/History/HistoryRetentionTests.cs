@@ -375,6 +375,37 @@ public class HistoryRetentionTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RemoteSync_TombstoneWithoutTextKeepsLocalText(bool remoteNewer)
+    {
+        await using var f = await Fixture.CreateAsync(Token);
+        var localModified = DateTime.UtcNow.AddDays(-1);
+        var record = Record("content", localModified, localModified);
+        record.SyncStatus = HistorySyncStatus.Synced;
+        f.Db.HistoryRecords.Add(record);
+        await f.Db.SaveChangesAsync(Token);
+        // WebDAV tombstones carry no text so that deleting does not upload the content again.
+        var remote = new HistoryRecordDto
+        {
+            Type = record.Type,
+            Hash = record.Hash,
+            Text = string.Empty,
+            CreateTime = record.Timestamp,
+            LastModified = localModified.AddHours(remoteNewer ? 1 : -1),
+            LastAccessed = localModified,
+            Version = record.Version + 1,
+            IsDeleted = true
+        };
+
+        await f.Manager.SyncRemoteHistoryAsync([remote], Token);
+
+        var saved = await f.Db.HistoryRecords.AsNoTracking().SingleAsync(Token);
+        Assert.AreEqual(remoteNewer, saved.IsDeleted);
+        Assert.AreEqual("content", saved.Text);
+    }
+
+    [TestMethod]
     [DataRow(9, -1)]
     [DataRow(9, 1)]
     [DataRow(10, -1)]
