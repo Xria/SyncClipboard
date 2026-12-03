@@ -31,8 +31,8 @@ internal sealed class WebDavHistoryStore(
     private WebDavBase? _cachedClient;
 
     public bool RequiresHistoryPolling => true;
-    public Task<bool> SupportsHistoryTagsAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
-    public Task<bool> SupportsHistoryTitleAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
+    public Task<bool> SupportsHistoryTagsAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+    public Task<bool> SupportsHistoryTitleAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
     public event Action<HistoryRecordDto>? HistoryChanged { add { } remove { } }
 
     internal sealed class Entry
@@ -192,7 +192,7 @@ internal sealed class WebDavHistoryStore(
             foreach (var entry in expired)
             {
                 var deleted = Copy(entry.Record);
-                deleted.Text = string.Empty;
+                RemoveContent(deleted);
                 deleted.IsDeleted = true;
                 deleted.Version = checked(deleted.Version + 1);
                 deleted.LastModified = now;
@@ -272,6 +272,8 @@ internal sealed class WebDavHistoryStore(
             }
             var record = Copy(dto);
             record.Hash = record.Hash.ToUpperInvariant();
+            record.Tags = record.Tags is null ? null : HistoryTags.Normalize(record.Tags);
+            record.Title = HistoryTitles.Normalize(record.Title);
             record.Version = Math.Max(dto.Version, (previous?.Record.Version ?? 0) + 1);
             record.HasData = file is not null;
             record.IsDeleted = false;
@@ -308,16 +310,24 @@ internal sealed class WebDavHistoryStore(
                 // Tombstones keep no text, so a restore must upload the complete record again.
                 throw new RemoteHistoryNotFoundException("WebDAV history record was deleted; upload it again to restore it.");
             }
+            // Null tags or title mean "unchanged", as on the official server.
+            if (dto.Tags is not null)
+            {
+                record.Tags = HistoryTags.Normalize(dto.Tags);
+            }
+            record.Title = HistoryTitles.Normalize(dto.Title) ?? record.Title;
             record.Starred = dto.Starred ?? record.Starred;
             record.Pinned = dto.Pinned ?? record.Pinned;
             record.IsDeleted = dto.IsDelete ?? record.IsDeleted;
             record.LastAccessed = dto.LastAccessed ?? record.LastAccessed;
             record.LastModified = dto.LastModified ?? DateTimeOffset.UtcNow;
-            record.Version = version;
+            // An equal version would tie with the event it replaces (e.g. a client backfilling tags or a title
+            // without a local edit); publish the next revision so the update wins deterministically.
+            record.Version = Math.Max(version, record.Version + 1);
             if (record.IsDeleted)
             {
                 // Deleting must not write another copy of the content to the server.
-                record.Text = string.Empty;
+                RemoveContent(record);
             }
             await AppendAsync(new Entry { Record = record, DataHash = entry.DataHash }, cancellationToken);
             return Metadata(record);
@@ -391,8 +401,18 @@ internal sealed class WebDavHistoryStore(
     private static RemoteHistoryConflictException Conflict(HistoryRecordDto record) =>
         new("WebDAV history record changed on another device.", Metadata(record));
 
+    // Tombstones keep identity and metadata only. Null tags and title tell clients to keep their local values.
+    private static void RemoveContent(HistoryRecordDto record)
+    {
+        record.Text = string.Empty;
+        record.Title = null;
+        record.Tags = null;
+    }
+
     private static HistoryRecordUpdateDto Metadata(HistoryRecordDto record) => new()
     {
+        Tags = record.Tags,
+        Title = record.Title,
         Starred = record.Starred,
         Pinned = record.Pinned,
         IsDelete = record.IsDeleted,

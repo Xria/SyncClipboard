@@ -324,6 +324,82 @@ public class WebDavHistoryTests
     }
 
     [TestMethod]
+    public async Task TagsAndTitlesSyncAndDeletionDoesNotStoreThem()
+    {
+        using var dav = new MemoryDav();
+        using var client = new TestDav(dav);
+        var store = new WebDavHistoryStore(() => client);
+        Assert.IsTrue(await store.SupportsHistoryTagsAsync(Token));
+        Assert.IsTrue(await store.SupportsHistoryTitleAsync(Token));
+        var record = Record(1);
+        record.Tags = [" work ", "work", "alpha"];
+        record.Title = " uploaded title ";
+        var uploaded = await store.UploadHistoryAsync(record, null, cancellationToken: Token);
+        var cold = (await new WebDavHistoryStore(() => client).GetHistorySnapshotAsync(Token)).Single();
+        string[] normalizedTags = ["alpha", "work"];
+        CollectionAssert.AreEqual(normalizedTags, cold.Tags);
+        Assert.AreEqual("uploaded title", cold.Title);
+
+        var saved = await store.UpdateHistoryAsync(ProfileType.Text, "1", new()
+        {
+            Tags = ["private-tag"],
+            Title = "secret title",
+            Version = uploaded.Version + 1,
+            LastModified = DateTimeOffset.UtcNow
+        }, Token);
+        string[] updatedTags = ["private-tag"];
+        CollectionAssert.AreEqual(updatedTags, saved!.Tags);
+        Assert.AreEqual("secret title", saved.Title);
+
+        // Null tags and title leave the stored values unchanged.
+        await store.UpdateHistoryAsync(ProfileType.Text, "1", new()
+        {
+            Starred = true,
+            Version = saved.Version + 1,
+            LastModified = DateTimeOffset.UtcNow
+        }, Token);
+        var starred = (await new WebDavHistoryStore(() => client).GetHistorySnapshotAsync(Token)).Single();
+        Assert.IsTrue(starred.Starred);
+        Assert.AreEqual("secret title", starred.Title);
+        CollectionAssert.AreEqual(updatedTags, starred.Tags);
+
+        await store.UpdateHistoryAsync(ProfileType.Text, "1", new()
+        {
+            IsDelete = true,
+            Version = starred.Version + 1,
+            LastModified = DateTimeOffset.UtcNow
+        }, Token);
+        var tombstone = (await store.GetHistorySnapshotAsync(Token)).Single();
+        Assert.IsTrue(tombstone.IsDeleted);
+        Assert.IsNull(tombstone.Title);
+        Assert.IsNull(tombstone.Tags);
+        Assert.IsFalse(dav.EventTexts.Any(text => text.Contains("\"isDeleted\":true", StringComparison.Ordinal)
+            && (text.Contains("secret title", StringComparison.Ordinal) || text.Contains("private-tag", StringComparison.Ordinal))));
+    }
+
+    [TestMethod]
+    public async Task EqualVersionUpdateWinsOverTheEventItReplaces()
+    {
+        using var dav = new MemoryDav();
+        using var client = new TestDav(dav);
+        // An event from an older client without tags, named to sort after any later event with equal metadata.
+        var modified = DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O");
+        PublishRaw(dav, $$$"""{"schemaVersion":1,"record":{"hash":"1","type":"Text","text":"text 1","version":3,"createTime":"{{{modified}}}","lastModified":"{{{modified}}}","lastAccessed":"{{{modified}}}"}}""",
+            id: new string('f', 32));
+        var store = new WebDavHistoryStore(() => client);
+        // A client backfilling tags sends the version it already has.
+        var saved = await store.UpdateHistoryAsync(ProfileType.Text, "1", new()
+        {
+            Tags = ["work"],
+            Version = 3,
+            LastModified = DateTimeOffset.Parse(modified)
+        }, Token);
+        Assert.AreEqual(4, saved!.Version);
+        string[] expected = ["work"];
+        CollectionAssert.AreEqual(expected, (await new WebDavHistoryStore(() => client).GetHistorySnapshotAsync(Token)).Single().Tags);
+    }
+
+    [TestMethod]
     [TestCategory("WebDavIntegration")]
     public async Task RealWebDav100RecordsAndAttachmentRoundTripInTemporaryCollection()
     {
@@ -403,10 +479,12 @@ public class WebDavHistoryTests
     };
 
     // Publishes bytes directly, as another client version or a damaged server could.
-    private static void PublishRaw(MemoryDav dav, string body, string? hashedBody = null)
+    private static void PublishRaw(MemoryDav dav, string body, string? hashedBody = null, string? id = null)
     {
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hashedBody ?? body)));
-        dav.Write($"/history-v1/records/{Guid.NewGuid():N}-{hash}.json", Encoding.UTF8.GetBytes(body));
+        dav.AddDirectory("/history-v1");
+        dav.AddDirectory("/history-v1/records");
+        dav.Write($"/history-v1/records/{id ?? Guid.NewGuid().ToString("N")}-{hash}.json", Encoding.UTF8.GetBytes(body));
     }
 
     private sealed class TestDav(MemoryDav handler, string baseAddress = "https://dav.test/") : WebDavBase
