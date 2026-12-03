@@ -27,10 +27,16 @@ Each event contains schemaVersion=1, the existing HistoryRecordDto, and an optio
 An upload writes a unique pending file, verifies its downloaded body, then publishes it with WebDAV MOVE and Overwrite:F.
 Interrupted staging writes cannot hide existing records or block future synchronization. Unpublished staging files may remain.
 Published event bodies are checked against their filenames before being cached or merged.
+An event that fails this check, or uses an unsupported schema or profile type, is skipped and logged instead of failing
+the whole read, and is re-checked after five minutes. One bad event therefore cannot stop every other record or upload.
+The event cache follows the latest directory listing: events removed from the server are forgotten, not merged from memory.
 Readers merge by profile identity (type plus normalized hash) and select a deterministic winner by
 version descending, deletion flag descending, modification time descending, and event filename descending.
 Identical-revision concurrent deletion wins a stale edit. New copies after deletion use a higher revision.
 Deleting a record appends a tombstone so an offline device does not resurrect it.
+Tombstones, including retention expiries, store no text, so deleting does not write the content to the server again.
+Because a tombstone cannot supply the content, an update that would restore a deleted record returns NotFound and the
+client uploads the complete record again. Clients ignore a tombstone's empty text instead of copying it locally.
 Updates and uploads copy DTOs rather than mutating cached or caller-owned objects.
 
 ## Why no shared index
@@ -45,6 +51,9 @@ The shipped design therefore does not rely on ETags, server clocks, or shared-fi
 GET, PUT, PROPFIND (Depth:1), MKCOL, and MOVE within the same configured folder.
 Directory requests end in '/' to avoid redirect-related loss of the Authorization header.
 Existing-collection MKCOL status 403/405 is accepted only after PROPFIND confirms the collection exists.
+A missing history-v1/records collection means an empty history only when the configured account folder exists.
+If the account folder itself returns 404 (wrong path, storage not mounted), the read fails instead of reporting an empty
+history, which would otherwise turn every synced record local-only and upload it again.
 All other HTTP failures remain errors. Attachment PUT failures cannot publish a history event.
 Downloaded transfer data must pass SHA-256 verification before being accepted.
 
@@ -62,6 +71,12 @@ Safe event compaction and blob garbage collection require a separate synchroniza
 published events while clients are running, because that can discard tombstones or reveal an older revision.
 The existing content is not end-to-end encrypted by this feature.
 
+## Compatibility
+
+Builds from before 2026-12-03 copy a tombstone's text into the local record and restore deleted records from the tombstone.
+Mixed with later builds, they can blank the text of a record restored around the time it was deleted, so update every
+device together.
+
 ## Validation
 
 - Full core test suite after implementation: 987 passed, 48 skipped, 0 failed.
@@ -73,6 +88,9 @@ The existing content is not end-to-end encrypted by this feature.
 - New unit tests cover independent concurrent writes without ETags, simultaneous edits, tombstones, intentional restoration,
   corrupted/partial reads, failed attachment uploads, interrupted staging uploads, filters, and protected-record retention.
 - Windows WinUI3 x64 self-contained publish is built from this tree.
+- 2026-12-03 robustness changes (skipped unreadable events, cache following the listing, missing account folder as an
+  error, text-free tombstones): full core suite 934 passed, 47 skipped, 0 failed. Each new test fails on the previous code.
+  The real WebDAV integration test was not rerun.
 - No live GUI launch or long-duration user workload was performed. The installed running client was not replaced.
 
 ## Reproduction

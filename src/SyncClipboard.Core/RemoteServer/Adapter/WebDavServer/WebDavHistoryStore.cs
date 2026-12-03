@@ -13,16 +13,21 @@ namespace SyncClipboard.Core.RemoteServer.Adapter.WebDavServer;
 // Immutable, content-verified events avoid shared-index lost updates on DAV servers whose
 // If-Match/PUT implementation is not atomic. The filename contains a GUID and the body hash.
 // Attachments live outside file/, which legacy clients may delete on every clipboard push.
-internal sealed class WebDavHistoryStore(Func<WebDavBase> getClient, Func<WebDavConfig>? getConfig = null)
+internal sealed class WebDavHistoryStore(
+    Func<WebDavBase> getClient, Func<WebDavConfig>? getConfig = null, ILogger? logger = null)
     : IHistorySyncServer, IHistorySnapshotServer
 {
     internal const string Root = "history-v1";
     internal const string RecordRoot = Root + "/records";
     private const string DataRoot = Root + "/data";
+    private const string LogTag = "WebDavHistory";
+    // A rejected event is re-checked after this delay instead of on every poll.
+    private static readonly TimeSpan RejectedEventRetryDelay = TimeSpan.FromMinutes(5);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly SemaphoreSlim _readGate = new(1, 1);
     private readonly Dictionary<string, Entry> _events = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _rejectedEvents = new(StringComparer.Ordinal);
     private WebDavBase? _cachedClient;
 
     public bool RequiresHistoryPolling => true;
@@ -78,6 +83,7 @@ internal sealed class WebDavHistoryStore(Func<WebDavBase> getClient, Func<WebDav
             if (!ReferenceEquals(client, _cachedClient))
             {
                 _events.Clear();
+                _rejectedEvents.Clear();
                 _cachedClient = client;
             }
             List<WebDavNode> nodes;
@@ -87,14 +93,28 @@ internal sealed class WebDavHistoryStore(Func<WebDavBase> getClient, Func<WebDav
             }
             catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
-                return [];
-            }
-            foreach (var node in nodes.Where(n => !n.IsFolder && IsEventName(n.Name)))
-            {
-                if (!_events.ContainsKey(node.Name))
+                // Only an existing account folder without history means "no remote history yet". A missing
+                // folder (wrong path, storage not mounted) must not make every synced record look deleted.
+                if (!await client.DirectoryExist("./", token))
                 {
-                    _events.Add(node.Name, await ReadEntryAsync(client, node.Name, token));
+                    throw new HttpRequestException(
+                        "The WebDAV folder was not found; remote history is unavailable.", ex, HttpStatusCode.NotFound);
                 }
+                nodes = [];
+            }
+            var listed = nodes.Where(n => !n.IsFolder && IsEventName(n.Name))
+                .Select(n => n.Name).ToHashSet(StringComparer.Ordinal);
+            // The listing is authoritative: forget events that were removed remotely.
+            RemoveUnlisted(_events, listed);
+            RemoveUnlisted(_rejectedEvents, listed);
+            var now = DateTimeOffset.UtcNow;
+            foreach (var name in listed.Where(name => !_events.ContainsKey(name)))
+            {
+                if (_rejectedEvents.TryGetValue(name, out var retryAt) && now < retryAt)
+                {
+                    continue;
+                }
+                await LoadEventAsync(client, name, now, token);
             }
             // A deterministic total order makes all devices converge even when offline edits
             // have equal versions/timestamps. A deletion wins a simultaneous stale edit.
@@ -107,6 +127,34 @@ internal sealed class WebDavHistoryStore(Func<WebDavBase> getClient, Func<WebDav
         finally
         {
             _readGate.Release();
+        }
+    }
+
+    private async Task LoadEventAsync(WebDavBase client, string name, DateTimeOffset now, CancellationToken token)
+    {
+        try
+        {
+            _events.Add(name, await ReadEntryAsync(client, name, token));
+            _rejectedEvents.Remove(name);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or JsonException)
+        {
+            // Unverified or unsupported (e.g. newer schema) events are never merged, but one of them
+            // must not stop every other record from synchronizing.
+            _rejectedEvents[name] = now + RejectedEventRetryDelay;
+            logger?.Write(LogTag, $"Skipped WebDAV history event {name}: {ex.Message}");
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            // Removed after the listing; the next listing decides whether it still exists.
+        }
+    }
+
+    private static void RemoveUnlisted<T>(Dictionary<string, T> cache, HashSet<string> listed)
+    {
+        foreach (var name in cache.Keys.Where(name => !listed.Contains(name)).ToArray())
+        {
+            cache.Remove(name);
         }
     }
 
@@ -142,6 +190,7 @@ internal sealed class WebDavHistoryStore(Func<WebDavBase> getClient, Func<WebDav
             foreach (var entry in expired)
             {
                 var deleted = Copy(entry.Record);
+                deleted.Text = string.Empty;
                 deleted.IsDeleted = true;
                 deleted.Version = checked(deleted.Version + 1);
                 deleted.LastModified = now;
@@ -252,12 +301,22 @@ internal sealed class WebDavHistoryStore(Func<WebDavBase> getClient, Func<WebDav
             {
                 throw Conflict(record);
             }
+            if (record.IsDeleted && dto.IsDelete is false)
+            {
+                // Tombstones keep no text, so a restore must upload the complete record again.
+                throw new RemoteHistoryNotFoundException("WebDAV history record was deleted; upload it again to restore it.");
+            }
             record.Starred = dto.Starred ?? record.Starred;
             record.Pinned = dto.Pinned ?? record.Pinned;
             record.IsDeleted = dto.IsDelete ?? record.IsDeleted;
             record.LastAccessed = dto.LastAccessed ?? record.LastAccessed;
             record.LastModified = dto.LastModified ?? DateTimeOffset.UtcNow;
             record.Version = version;
+            if (record.IsDeleted)
+            {
+                // Deleting must not write another copy of the content to the server.
+                record.Text = string.Empty;
+            }
             await AppendAsync(new Entry { Record = record, DataHash = entry.DataHash }, cancellationToken);
         }
         finally

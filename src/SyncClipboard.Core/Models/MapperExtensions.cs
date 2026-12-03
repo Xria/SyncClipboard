@@ -43,7 +43,11 @@ public static class MapperExtensions
 
     public static void ApplyBasicFromRemote(this HistoryRecord entity, HistoryRecordDto dto)
     {
-        entity.Text = dto.Text;
+        // Storage-backend tombstones may carry no text; deletion must not erase local content.
+        if (!dto.IsDeleted)
+        {
+            entity.Text = dto.Text;
+        }
         if (dto.CreateTime.UtcDateTime < entity.Timestamp)
         {
             entity.Timestamp = dto.CreateTime.UtcDateTime;
